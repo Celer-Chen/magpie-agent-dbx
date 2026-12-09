@@ -5,10 +5,18 @@
 // 3. On disconnect, removes our row and restores DBX's previous default model.
 import fs from 'node:fs';
 import { paths, readJson, syncHomeLink, writeJsonAtomic } from './lib/paths.mjs';
-import { parseSelection, restoreDbxDb, syncToDbxDb } from './lib/dbx-store.mjs';
+import { dbxTakeoverInstalled, parseSelection, restoreDbxDb, syncToDbxDb } from './lib/dbx-store.mjs';
 
 const STARTED = Symbol.for('magpie.agent.dbx.started.v1');
 const POLL_MS = 2000;
+const SAY_DEDUPE_MS = 5 * 60 * 1000;
+const CORRUPT_SELECTION_TICKS = 3;
+const corruptSelectionTicks = new Map();
+
+function stateWithoutStamp(state) {
+  const { lastSyncedAt, ...rest } = state ?? {};
+  return JSON.stringify(rest);
+}
 
 export async function runSyncOnce(env = process.env, platform = process.platform) {
   const home = syncHomeLink(env, platform);
@@ -17,23 +25,42 @@ export async function runSyncOnce(env = process.env, platform = process.platform
     return { ok: false, stage: 'detect', home, reason: home.reason || 'DBX database not found' };
   }
 
-  const selFile = readJson(p.selection);
-  if (!selFile.ok && !selFile.missing) {
-    return { ok: false, stage: 'selection', home, reason: `unreadable selection file: ${selFile.error}` };
-  }
-  const selection = selFile.ok ? parseSelection(selFile.value) : null;
-
   const stateFile = readJson(p.state);
   const prevState =
     stateFile.ok && stateFile.value && typeof stateFile.value === 'object' ? stateFile.value : null;
 
+  const selFile = readJson(p.selection);
+  let selection = null;
+  let corruptReason = null;
+  if (selFile.ok) {
+    corruptSelectionTicks.delete(p.selection);
+    selection = parseSelection(selFile.value);
+  } else if (selFile.missing) {
+    corruptSelectionTicks.delete(p.selection);
+  } else {
+    // Magpie rewrites this file on every change; a single unreadable read is
+    // likely a partial write, so only treat it as disconnected once it stays
+    // broken across several ticks.
+    const ticks = (corruptSelectionTicks.get(p.selection) ?? 0) + 1;
+    corruptSelectionTicks.set(p.selection, ticks);
+    if (ticks < CORRUPT_SELECTION_TICKS) {
+      return { ok: false, stage: 'selection', home, reason: `Unreadable selection file ${p.selection}: ${selFile.error}` };
+    }
+    corruptReason = `Selection file stayed unreadable for ${ticks} checks (${selFile.error}); treating it as disconnected.`;
+  }
+
   if (!selection) {
-    if (!prevState?.active) {
-      return { ok: true, stage: 'idle', home, changed: false };
+    if (!prevState?.active && !(await dbxTakeoverInstalled(p.db))) {
+      return corruptReason
+        ? { ok: true, stage: 'idle', home, changed: false, reason: corruptReason }
+        : { ok: true, stage: 'idle', home, changed: false };
     }
     const restored = await restoreDbxDb(p.db, prevState);
     if (restored.ok) {
       fs.rmSync(p.state, { force: true });
+    }
+    if (corruptReason) {
+      return { ...restored, stage: 'restore', home, reason: restored.ok ? corruptReason : `${corruptReason} ${restored.reason}` };
     }
     return { ...restored, stage: 'restore', home };
   }
@@ -41,12 +68,7 @@ export async function runSyncOnce(env = process.env, platform = process.platform
   const synced = await syncToDbxDb(p.db, selection, prevState);
   if (synced.ok && synced.state) {
     const nextState = { ...synced.state, lastSyncedAt: new Date().toISOString() };
-    if (
-      !prevState ||
-      synced.changed ||
-      prevState.lastGatewayKey !== nextState.lastGatewayKey ||
-      prevState.previousDefaultId !== nextState.previousDefaultId
-    ) {
+    if (!prevState || synced.changed || stateWithoutStamp(prevState) !== stateWithoutStamp(nextState)) {
       writeJsonAtomic(p.state, nextState);
     }
   }
@@ -65,10 +87,16 @@ function start(input) {
     }
   };
 
-  let lastMsg = '';
+  // Dedupe only for a limited window so a recurring condition (e.g. a warning
+  // seen again after a restart) is reported instead of being swallowed forever.
+  let lastKey = '';
+  let lastKeyAt = 0;
   const say = (level, msg) => {
-    if (msg === lastMsg) return;
-    lastMsg = msg;
+    const key = `${level}\0${msg}`;
+    const now = Date.now();
+    if (key === lastKey && now - lastKeyAt < SAY_DEDUPE_MS) return;
+    lastKey = key;
+    lastKeyAt = now;
     log(level, msg);
   };
 
@@ -82,6 +110,7 @@ function start(input) {
           if (res.stage !== 'detect') say('warn', `dbx: ${res.reason}`);
           return;
         }
+        if (res.reason) say('warn', `dbx: ${res.reason}`);
         if (res.stage === 'sync' && res.changed) {
           say('info', `dbx: synced ${res.modelCount} model(s) into dbx.db`);
         } else if (res.stage === 'restore' && res.changed) {

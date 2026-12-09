@@ -4,9 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { agent, connect, MAGPIE_CONFIG_ID } from '../dbx.agent.mjs';
-import { defaultDbxDataDir, paths, resolveDbxDataDir, syncHomeLink, writeJsonAtomic } from '../lib/paths.mjs';
+import { defaultDbxDataDir, homeDir, paths, resolveDbxDataDir, syncHomeLink, writeJsonAtomic } from '../lib/paths.mjs';
 import { openDatabase } from '../lib/sqlite.mjs';
-import { inspectDbxDb, parseSelection, restoreDbxDb, syncToDbxDb } from '../lib/dbx-store.mjs';
+import { dbxTakeoverInstalled, inspectDbxDb, parseSelection, restoreDbxDb, syncToDbxDb } from '../lib/dbx-store.mjs';
 import plugin, { runSyncOnce } from '../index.mjs';
 
 async function createMockDbxDb(dbFile, { withUserConfig = true, collidingName = null } = {}) {
@@ -114,6 +114,18 @@ test('defaultDbxDataDir matches Tauri app_data_dir on macOS, Windows and Linux',
     defaultDbxDataDir({ HOME: '/home/alice' }, 'linux'),
     path.join('/home/alice', '.local', 'share', 'com.dbx.app')
   );
+});
+
+test('Windows home ignores POSIX-style HOME values from Git-Bash environments', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-dbx-home-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  assert.equal(homeDir({ USERPROFILE: root, HOME: '/c/Users/u' }, 'win32'), root);
+  assert.equal(homeDir({ HOME: 'C:/Users/u' }, 'win32'), 'C:/Users/u');
+  assert.equal(homeDir({ USERPROFILE: '\\\\server\\share' }, 'win32'), '\\\\server\\share');
+  assert.equal(homeDir({ HOME: '/c/Users/u' }, 'win32'), os.homedir());
+  assert.equal(homeDir({ HOME: '/home/u', USERPROFILE: 'C:\\Users\\u' }, 'linux'), '/home/u');
+  const resolved = paths({ USERPROFILE: root, HOME: '/c/Users/u', APPDATA: path.join(root, 'AppData') }, 'win32');
+  assert.equal(resolved.root, path.join(root, '.config', 'magpie'));
 });
 
 test('syncHomeLink creates, updates, cleans dangling, and refuses non-symlink directories', async () => {
@@ -316,4 +328,85 @@ test('runSyncOnce full host lifecycle: detect -> connect -> update -> disconnect
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('a lost state file cannot erase the restore snapshot', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-dbx-state-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dbFile = path.join(root, 'dbx.db');
+  await createMockDbxDb(dbFile, { withUserConfig: true });
+  const sel = parseSelection({
+    gateway: { url: 'http://127.0.0.1:3425/v1' },
+    model: 'openai/gpt-5',
+    models: [{ name: 'openai/gpt-5' }],
+  });
+  const first = await syncToDbxDb(dbFile, sel, null);
+  assert.equal(first.ok, true, first.reason);
+  assert.equal(first.state.previousDefaultId, 'user-cfg-1');
+  assert.deepEqual(first.state.previousChatActive, { configId: 'user-cfg-1', modelId: 'glm-5.3-flash' });
+
+  // The private state file vanished; the database copy is authoritative.
+  const stale = await syncToDbxDb(dbFile, sel, null);
+  assert.equal(stale.ok, true, stale.reason);
+  assert.equal(stale.state.previousDefaultId, 'user-cfg-1');
+  assert.deepEqual(stale.state.previousChatActive, { configId: 'user-cfg-1', modelId: 'glm-5.3-flash' });
+
+  // Restore with no state argument at all still reinstates the user's setup.
+  const restored = await restoreDbxDb(dbFile, null);
+  assert.equal(restored.ok, true, restored.reason);
+  const after = await inspectDbxDb(dbFile);
+  assert.equal(after.defaultConfig, 'glm-5.3-flash');
+  assert.deepEqual(after.activeChat, { configId: 'user-cfg-1', modelId: 'glm-5.3-flash' });
+});
+
+test('takeover detection survives a missing state file', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-dbx-takeover-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dbFile = path.join(root, 'dbx.db');
+  await createMockDbxDb(dbFile, { withUserConfig: true });
+  assert.equal(await dbxTakeoverInstalled(dbFile), false);
+  const sel = parseSelection({
+    gateway: { url: 'http://127.0.0.1:3425/v1' },
+    model: 'openai/gpt-5',
+    models: [{ name: 'openai/gpt-5' }],
+  });
+  await syncToDbxDb(dbFile, sel, null);
+  assert.equal(await dbxTakeoverInstalled(dbFile), true);
+  await restoreDbxDb(dbFile, null);
+  assert.equal(await dbxTakeoverInstalled(dbFile), false);
+});
+
+test('a persistently unreadable selection falls back to disconnected idle', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'magpie-dbx-sel-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { HOME: path.join(root, 'home') };
+  const dataDir = defaultDbxDataDir(env, 'darwin');
+  await createMockDbxDb(path.join(dataDir, 'dbx.db'));
+  const p = paths(env, 'darwin');
+  fs.mkdirSync(path.dirname(p.selection), { recursive: true });
+  fs.writeFileSync(p.selection, '{ not json');
+
+  const first = await runSyncOnce(env, 'darwin');
+  assert.equal(first.ok, false);
+  assert.equal(first.stage, 'selection');
+  const second = await runSyncOnce(env, 'darwin');
+  assert.equal(second.ok, false);
+  assert.equal(second.stage, 'selection');
+  const third = await runSyncOnce(env, 'darwin');
+  assert.equal(third.ok, true, third.reason);
+  assert.equal(third.stage, 'idle');
+  assert.equal(third.changed, false);
+  assert.match(third.reason, /stayed unreadable/);
+
+  // A readable (disconnected) selection resets the grace counter.
+  fs.writeFileSync(p.selection, '{}');
+  const readable = await runSyncOnce(env, 'darwin');
+  assert.equal(readable.ok, true);
+  assert.equal(readable.stage, 'idle');
+  assert.equal(readable.reason, undefined);
+
+  fs.writeFileSync(p.selection, '{ not json');
+  const again = await runSyncOnce(env, 'darwin');
+  assert.equal(again.ok, false);
+  assert.equal(again.stage, 'selection');
 });

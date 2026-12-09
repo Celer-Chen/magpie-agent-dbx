@@ -11,7 +11,7 @@ Targets **DBX 0.6.x** (desktop, macOS / Windows / Linux).
 ## What it does
 
 - Writes the tables DBX actually reads: `ai_configs` and `app_state` in `dbx.db`. No DBX source changes.
-- Owns one row only (`id=magpie`, openai-compatible). Your other configs and secrets stay put.
+- Owns one row only (`id=magpie`, openai-compatible), plus one private `app_state` key holding the restore snapshot. Your other configs and secrets stay put.
 - Snapshots the previous default and active chat model, then restores them on disconnect.
 - Uses Magpie's `/v1` endpoint with `apiStyle: completions`.
 - Finds the data dir on macOS (`~/Library/Application Support/com.dbx.app`), Windows (`%APPDATA%\com.dbx.app`), and Linux (`$XDG_DATA_HOME/com.dbx.app`). Honors `DBX_DATA_DIR`.
@@ -52,7 +52,7 @@ On load the plugin links `~/.config/magpie/dbx-home` → the DBX data dir so Mag
 
 ### Steps
 
-1. **Preflight**: `node tools/doctor.mjs` (Node ≥ 22.5). Confirm it found `dbx.db`.
+1. **Preflight**: `node tools/doctor.mjs` (Node ≥ 22.13). Confirm it found `dbx.db`.
 2. **Install the plugin**, then open Magpie so the host can create the home link. `magpie ls` should list DBX.
 3. **Pick a model** on Magpie's Agents page → **DBX**.
 4. **Restart DBX**. It loads AI configs from SQLite at startup and caches them in memory.
@@ -103,6 +103,7 @@ ai_configs row id=magpie
   endpoint=<Magpie /v1>
   apiKey left empty (a plaintext key retriggers DBX's secret-store wizard)
 app_state.ai_chat_selection_v1.active → that row + current model
+app_state.magpie.previous_state_v1 → pre-connect default/chat snapshot (plugin-private)
     │
     ▼
 Restart DBX to reload SQLite

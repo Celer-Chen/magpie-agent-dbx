@@ -1,6 +1,6 @@
 {
   "name": "magpie-agent-dbx",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Magpie agent plugin for DBX: writes Magpie's gateway and model list into DBX's AI configuration, with clean restore on disconnect.",
   "type": "module",
   "main": "./index.mjs",
@@ -32,7 +32,7 @@
   ],
   "license": "MIT",
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.13.0"
   },
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",

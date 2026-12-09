@@ -11,7 +11,7 @@
 ## 特性
 
 - **写入 DBX 真正读取的库**：同步目标是 `dbx.db` 里的 `ai_configs` / `app_state`，不改 DBX 源码。
-- **只动 Magpie 这一行**：用固定 id `magpie` 的 openai-compatible 配置；你自己加的模型和密钥不会被覆盖。
+- **只动 Magpie 这一行**：用固定 id `magpie` 的 openai-compatible 配置；另在 `app_state` 写一个插件私有的还原快照键；你自己加的模型和密钥不会被覆盖。
 - **断开即还原**：记下写入前的默认配置和当前对话模型，断开或卸载后还原。
 - **OpenAI 兼容网关**：`endpoint` 写成 Magpie 的 `/v1`，`apiStyle` 为 `completions`。
 - **跨平台数据目录**：macOS `~/Library/Application Support/com.dbx.app`，Windows `%APPDATA%\com.dbx.app`，Linux `$XDG_DATA_HOME/com.dbx.app`；也认 `DBX_DATA_DIR`。
@@ -52,7 +52,7 @@ github:zonsunny/magpie-agent-dbx
 
 ### 步骤
 
-1. **体检**：`node tools/doctor.mjs`（需要 Node ≥ 22.5）。确认找到了 `dbx.db`。
+1. **体检**：`node tools/doctor.mjs`（需要 Node ≥ 22.13）。确认找到了 `dbx.db`。
 2. **安装插件**，然后打开 Magpie（让插件宿主把上面的链接建好）。`magpie ls` 应能列出 DBX。
 3. **在 Magpie 里选模型**：Agents 页 → **DBX** → 模型。
 4. **重启 DBX**。DBX 启动时才从 SQLite 加载 AI 配置，内存里的列表不会自动刷新。
@@ -103,6 +103,7 @@ ai_configs 行 id=magpie
   endpoint=<Magpie /v1>
   apiKey 留空（避免触发 DBX 的数据安全迁移）
 app_state.ai_chat_selection_v1.active → 该行 + 当前模型
+app_state.magpie.previous_state_v1 → 断开前的默认/会话快照（插件私有）
     │
     ▼
 重启 DBX 后从 SQLite 加载

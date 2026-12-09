@@ -6,23 +6,40 @@ import { inspectDbxDb } from '../lib/dbx-store.mjs';
 const jsonMode = process.argv.includes('--json');
 
 async function main() {
+  const problems = [];
   const p = paths();
   const defaultDir = defaultDbxDataDir();
   const linkInfo = { path: p.homeLink, target: null, isLink: false };
   try {
     const st = fs.lstatSync(p.homeLink);
     linkInfo.isLink = st.isSymbolicLink();
-    linkInfo.target = fs.realpathSync(p.homeLink);
-  } catch {
-    /* not created yet */
+    if (!linkInfo.isLink) {
+      problems.push(`${p.homeLink} exists but is not a symlink`);
+    } else {
+      try {
+        linkInfo.target = fs.realpathSync(p.homeLink);
+        const dataReal = p.dataDir ? fs.realpathSync(p.dataDir) : null;
+        if (dataReal && linkInfo.target !== dataReal) {
+          problems.push(`home link targets ${linkInfo.target}, expected ${dataReal}`);
+        }
+      } catch (error) {
+        if (error.code !== 'ENOENT') problems.push(`cannot resolve home link ${p.homeLink}: ${error.message}`);
+      }
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT') problems.push(`cannot inspect ${p.homeLink}: ${error.message}`);
   }
 
-  const dbInfo = p.db ? await inspectDbxDb(p.db) : { ok: false, reason: 'dbx.db not found' };
   const sel = readJson(p.selection);
+  if (!sel.ok && !sel.missing) problems.push(`selection file ${p.selection} is invalid/unreadable: ${sel.error}`);
   const state = readJson(p.state);
+  if (!state.ok && !state.missing) problems.push(`state file ${p.state} is invalid/unreadable: ${state.error}`);
+
+  const dbInfo = p.db ? await inspectDbxDb(p.db) : { ok: false, reason: 'dbx.db not found' };
+  if (!dbInfo.ok) problems.unshift(`database: ${dbInfo.reason}`);
 
   const report = {
-    ok: Boolean(p.db && dbInfo.ok),
+    ok: problems.length === 0,
     platform: process.platform,
     dataDir: p.dataDir || null,
     defaultDataDir: defaultDir,
@@ -31,6 +48,7 @@ async function main() {
     selectionFile: { path: p.selection, exists: sel.ok, model: sel.ok ? sel.value?.model ?? null : null },
     stateFile: { path: p.state, active: Boolean(state.ok && state.value?.active) },
     dbSummary: dbInfo,
+    problems,
   };
 
   if (jsonMode) {
@@ -55,13 +73,16 @@ async function main() {
     if (dbInfo.activeChat) {
       console.log(`  chat active   : configId=${dbInfo.activeChat.configId}, modelId=${dbInfo.activeChat.modelId}`);
     }
-    console.log('\nREADY — DBX database is readable and has the expected AI tables.');
-    process.exit(0);
   }
-
-  console.log(`\nPROBLEM: ${dbInfo.reason}`);
-  console.log('Open DBX once so dbx.db is initialized, or set DBX_DATA_DIR to its data directory.');
-  process.exit(1);
+  if (problems.length) {
+    for (const problem of problems) console.log(`Problem: ${problem}`);
+    if (!dbInfo.ok) {
+      console.log('Open DBX once so dbx.db is initialized, or set DBX_DATA_DIR to its data directory.');
+    }
+    process.exit(1);
+  }
+  console.log('\nREADY — DBX database is readable and has the expected AI tables.');
+  process.exit(0);
 }
 
 main().catch((err) => {
